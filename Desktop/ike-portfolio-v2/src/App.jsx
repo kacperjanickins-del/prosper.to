@@ -154,6 +154,17 @@ const corporateEvents = [
 
 const COLORS = ['#10b981', '#3b82f6', '#8b5cf6', '#f59e0b', '#ef4444', '#ec4899', '#06b6d4'];
 
+// Fallback prices (aktualne przybliżone)
+const fallbackPrices = {
+  'XTB': { price: 73.96, change: 1.10, changePercent: 1.51 },
+  'BFT': { price: 3720, change: 45, changePercent: 1.22 },
+  'MBR': { price: 368, change: 5.5, changePercent: 1.52 },
+  'PEO': { price: 208.20, change: 2.80, changePercent: 1.36 },
+  'GPW': { price: 68.10, change: 0.65, changePercent: 0.96 },
+  'KRU': { price: 479.70, change: 4.20, changePercent: 0.88 },
+  'SNT': { price: 294.20, change: -1.80, changePercent: -0.61 }
+};
+
 // Fetch price from Stooq via proxy
 const fetchStooqPrice = async (symbol) => {
   try {
@@ -217,66 +228,63 @@ export default function App() {
   const [priceError, setPriceError] = useState(null);
   const [dataSource, setDataSource] = useState('');
 
-  // Fallback prices (aktualne przybliżone)
-  const fallbackPrices = {
-    'XTB': { price: 73.96, change: 1.10, changePercent: 1.51 },
-    'BFT': { price: 3720, change: 45, changePercent: 1.22 },
-    'MBR': { price: 368, change: 5.5, changePercent: 1.52 },
-    'PEO': { price: 208.20, change: 2.80, changePercent: 1.36 },
-    'GPW': { price: 68.10, change: 0.65, changePercent: 0.96 },
-    'KRU': { price: 479.70, change: 4.20, changePercent: 0.88 },
-    'SNT': { price: 294.20, change: -1.80, changePercent: -0.61 }
-  };
-
   const fetchAllPrices = useCallback(async () => {
     setIsRefreshing(true);
     setPriceError(null);
-    
+
     const newPrices = {};
-    let successCount = 0;
-    let source = '';
-    
-    // Try Stooq first
-    for (const pos of portfolioData.positions) {
-      const stooqData = await fetchStooqPrice(pos.stooqSymbol);
-      if (stooqData) {
-        newPrices[pos.symbol] = stooqData;
-        successCount++;
-        source = 'Stooq';
+
+    // Fetch all symbols from Stooq in parallel
+    const stooqResults = await Promise.all(
+      portfolioData.positions.map(pos =>
+        fetchStooqPrice(pos.stooqSymbol).then(data => ({ symbol: pos.symbol, yahooSymbol: pos.yahooSymbol, data }))
+      )
+    );
+
+    const missing = [];
+    for (const { symbol, yahooSymbol, data } of stooqResults) {
+      if (data) {
+        newPrices[symbol] = data;
+      } else {
+        missing.push({ symbol, yahooSymbol });
       }
     }
-    
-    // If Stooq failed, try Yahoo
-    if (successCount === 0) {
-      for (const pos of portfolioData.positions) {
-        const yahooData = await fetchYahooPrice(pos.yahooSymbol);
-        if (yahooData) {
-          newPrices[pos.symbol] = yahooData;
-          successCount++;
-          source = 'Yahoo Finance';
-        }
+
+    // For symbols missing from Stooq, try Yahoo in parallel
+    if (missing.length > 0) {
+      const yahooResults = await Promise.all(
+        missing.map(({ symbol, yahooSymbol }) =>
+          fetchYahooPrice(yahooSymbol).then(data => ({ symbol, data }))
+        )
+      );
+      for (const { symbol, data } of yahooResults) {
+        if (data) newPrices[symbol] = data;
       }
     }
-    
-    // Fill missing with fallback
+
+    // Fill remaining with fallback cache
     for (const pos of portfolioData.positions) {
       if (!newPrices[pos.symbol]) {
         newPrices[pos.symbol] = { ...fallbackPrices[pos.symbol], source: 'cache' };
       }
     }
-    
-    if (successCount === 0) {
-      setPriceError('Używam zapisanych cen. Uruchom przez npm run dev dla live danych.');
+
+    const liveCount = Object.values(newPrices).filter(p => p.source !== 'cache').length;
+    const sources = [...new Set(Object.values(newPrices).filter(p => p.source !== 'cache').map(p => p.source))];
+    const sourceLabel = sources.join(' + ');
+
+    if (liveCount === 0) {
+      setPriceError('Brak połączenia z serwerem danych – używam zapisanych cen.');
       setIsOnline(false);
       setDataSource('Offline');
     } else {
       setIsOnline(true);
-      setDataSource(source);
-      if (successCount < portfolioData.positions.length) {
-        setPriceError(`Pobrano ${successCount}/${portfolioData.positions.length} cen z ${source}`);
+      setDataSource(sourceLabel);
+      if (liveCount < portfolioData.positions.length) {
+        setPriceError(`Pobrano ${liveCount}/${portfolioData.positions.length} cen (${sourceLabel})`);
       }
     }
-    
+
     setMarketPrices(newPrices);
     setLastUpdate(new Date());
     setIsRefreshing(false);
